@@ -1,0 +1,27 @@
+/// Every secret here is made up.
+namespace everos
+
+test "finds secrets" {
+    let n = "0123456789"
+    assert find_secret("use sk-abcdef$n") == .Some("API key")
+    assert find_secret("sk_live_abcdef$n") == .Some("Stripe key")
+    assert find_secret("AKIAABCDEF$n") == .Some("AWS access key")
+    assert find_secret("ghp_abcdefghij$n") == .Some("GitHub token")
+    assert find_secret("github_pat_abcdefghij$n") == .Some("GitHub token")
+    assert find_secret("xoxb-$n") == .Some("Slack token")
+    assert find_secret("AIza$n$n${n}abcde") == .Some("Google API key")
+    assert find_secret("-----BEGIN RSA ${"PRIVATE"} KEY-----") == .Some("private key")
+    assert find_secret("eyJ$n.eyJ$n.$n") == .Some("JWT")
+    assert find_secret("Bearer  $n$n") == .Some("bearer token")
+    assert find_secret("postgres://me:pw@host/db") == .Some("URL with embedded password")
+    assert find_secret("AWS_SECRET_ACCESS_KEY: \"abcd$n\"") == .Some("secret assignment")
+    assert find_secret("Password = hunter2x") == .Some("secret assignment")
+}
+
+test "lets ordinary text through" {
+    for text in [
+        "", "sk-${"loading"}-spinner-wrapper", "the task-0123456789abcdefgh", "AKIA${"ABCDEF"}01234567890", "password: the one in 1Password",
+        "password=$${DB_PASSWORD_1}", "password_policy: minimum12chars", "http://localhost:5173/@vite", "https://host/a:b@c", "token: short1",
+        "Bearer of news", "-----BEGIN PUBLIC KEY-----", "eyJabc.def", "secret", "=", ":", "://", "ghp_short", "日本語 token",
+    ] { assert find_secret(text) is .None }
+}

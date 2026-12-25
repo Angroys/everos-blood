@@ -1,0 +1,30 @@
+namespace everos
+
+priv fn bad(args: Vec<str>) -> str {
+    try { let _ = parse(args, Place { root: "r" })?; "ok" } catch { BadUsage { why } => why }
+}
+
+test "parses commands and options" {
+    let o = parse(["--user", "ann", "search", "--top-k=3", "green", "tea", "--json"], Place { root: "r" })?
+    assert o.command == "search" && o.words == ["green", "tea"] && o.top == 3 && o.json && o.place.user == "ann"
+    let t = parse(["add", "--subject", "S", "--", "--not-an-option"], Place { root: "r" })?
+    assert t.subject == .Some("S") && t.words == ["--not-an-option"]
+    assert parse(["update", "id", "-"], Place { root: "r" })?.words == ["id", "-"]
+}
+
+test "refuses bad options" {
+    assert bad(["--nope"]) == "unknown option --nope"
+    assert bad(["list", "--page"]) == "--page needs a value"
+    assert bad(["list", "--page", "0"]) == "--page must be a number from 1 to 1000000000"
+    assert bad(["search", "--top-k", "x"]).starts_with("--top-k must be")
+}
+
+test "prints memories without control characters" {
+    let m = Memory { id: "ep_1", time: "t", subject: "S\u{1b}[31m", content: "a\nb\u{9b}é\r", score: 1.5 }
+    let out = std.bytes.Bytes.new()
+    render(m, false, true, mut out)
+    assert out.to_str()? == "ep_1  t  1.50  S[31m\n    a\n    bé\n"
+    out.clear()
+    render(m, true, false, mut out)
+    assert out.to_str()? == "{\"id\":\"ep_1\",\"timestamp\":\"t\",\"subject\":\"S\\u001b[31m\",\"content\":\"a\\nb\u{9b}é\\r\"}\n"
+}

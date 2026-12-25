@@ -1,0 +1,9 @@
+/.blood/
+/everos-blood
+/target/
+.DS_Store
+.env
+.env.*
+.DS_Store
+*.log
+.blood/

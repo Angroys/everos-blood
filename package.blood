@@ -1,0 +1,10 @@
+Package {
+    name: "everos"
+    version: "0.1.0"
+    entry: "everos.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

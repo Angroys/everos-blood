@@ -1,0 +1,162 @@
+/// Refuses text that looks like it holds a password or key. The formats are those of
+/// `plugins/mcp/src/everos_mcp/guard.py` in EverOS.
+namespace everos
+
+priv fn is_word(b: u8) -> bool { is_name(b) && b != '-' }
+
+/// Letters, digits, `_` and `-`.
+priv fn is_name(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn is_alnum(b: u8) -> bool { is_word(b) && b != '_' }
+priv fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+priv fn is_upper_or_space(b: u8) -> bool { (b >= 'A' && b <= 'Z') || b == ' ' }
+priv fn is_aws(b: u8) -> bool { is_digit(b) || (b >= 'A' && b <= 'Z') }
+priv fn is_slack(b: u8) -> bool { is_alnum(b) || b == '-' }
+priv fn is_bearer(b: u8) -> bool { is_name(b) || b == '.' || b == '~' || b == '+' || b == '/' || b == '=' }
+priv fn is_url_user(b: u8) -> bool { is_url_password(b) && b != ':' }
+priv fn is_url_password(b: u8) -> bool { b != '/' && b != '?' && b != '#' && b != '@' && !is_blank(b) }
+priv fn is_unquoted(b: u8) -> bool { b != '"' && b != '\'' && b != '$' && !is_blank(b) }
+priv fn is_plain(b: u8) -> bool { is_unquoted(b) && b != '{' && b != '}' && b != '<' && b != '>' }
+
+/// Whether `d` holds `text` at `at`.
+fn has(d: [u8], at: u64, text: str) -> bool {
+    let n = text.len()
+    if at > d.len() || d.len() - at < n { return false }
+    for i in 0..n { if d[at + i] != text.byte(i) { return false } }
+    true
+}
+
+/// Where the run of bytes `keep` accepts, starting at `at`, ends.
+@inline
+priv fn run(d: [u8], at: u64, keep: u8 -> bool) -> u64 {
+    let i = at
+    while i < d.len() && keep(d[i]) { i += 1 }
+    i
+}
+
+priv fn has_digit(d: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if is_digit(d[i]) { return true } }
+    false
+}
+
+priv fn has_letter(d: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if is_alnum(d[i]) && !is_digit(d[i]) { return true } }
+    false
+}
+
+/// A regular expression's `\b`.
+priv fn is_edge(d: [u8], at: u64) -> bool {
+    (at > 0 && is_word(d[at - 1])) != (at < d.len() && is_word(d[at]))
+}
+
+priv fn is_jwt(d: [u8], at: u64) -> bool {
+    let a = run(d, at + 3, is_name)
+    if a < at + 13 || !has(d, a, ".eyJ") { return false }
+    let b = run(d, a + 4, is_name)
+    if b < a + 14 || !has(d, b, ".") { return false }
+    let c = run(d, b + 1, is_name)
+    while c > b + 1 && d[c - 1] == '-' { c -= 1 }
+    c >= b + 11
+}
+
+/// `scheme://user:password@`, with `at` on the colon.
+priv fn is_url_with_password(d: [u8], at: u64) -> bool {
+    let i = at
+    let scheme = false
+    while i > 0 && !scheme {
+        let b = d[i - 1]
+        let letter = b >= 'a' && b <= 'z'
+        if !letter && !is_digit(b) && b != '+' && b != '.' && b != '-' { return false }
+        i -= 1
+        scheme = letter && is_edge(d, i)
+    }
+    if !scheme { return false }
+    let user = run(d, at + 3, is_url_user)
+    if user == at + 3 || user > at + 67 || !has(d, user, ":") { return false }
+    let end = run(d, user + 1, is_url_password)
+    end > user + 1 && end <= user + 257 && has(d, end, "@")
+}
+
+/// Whether the name in `d[from..to]` ends in a word for a secret, in any case.
+priv fn names_a_secret(d: [u8], from: u64, to: u64) -> bool {
+    let name = std.bytes.Bytes.new()
+    for i in (if to - from > 16 { to - 16 } else { from })..to { name.push_byte(if d[i] >= 'A' && d[i] <= 'Z' { d[i] + 32 } else { d[i] }) }
+    let s = name.to_str() ?? ""
+    for word in ["password", "passwd", "secret", "token", "apikey", "api_key", "accesskey", "access_key", "secretkey", "secret_key", "privatekey", "private_key"] {
+        if s.ends_with(word) { return true }
+    }
+    false
+}
+
+/// `password = hunter2x`, with `at` on the `=` or `:`. The value must mix letters and digits.
+priv fn is_assignment(d: [u8], at: u64) -> bool {
+    let to = at
+    while to > 0 && is_blank(d[to - 1]) { to -= 1 }
+    if to > 0 && (d[to - 1] == '"' || d[to - 1] == '\'') { to -= 1 }
+    let from = to
+    while from > 0 && is_word(d[from - 1]) { from -= 1 }
+    if from == to || !names_a_secret(d, from, to) { return false }
+    let value = run(d, at + 1, is_blank)
+    if value < d.len() && (d[value] == '"' || d[value] == '\'') { value += 1 }
+    let end = run(d, value, is_unquoted)
+    let plain = run(d, value, is_plain)
+    plain >= value + 8 && has_digit(d, value, end) && has_letter(d, value, end)
+}
+
+/// The kind of secret found in `text`, never the secret itself.
+fn find_secret(text: str) -> Option<str> {
+    let owned = std.bytes.of_str(text)
+    let d = owned.view_of()
+    for i in 0..d.len() {
+        let b = d[i]
+        if b == ':' || b == '=' {
+            if b == ':' && has(d, i, "://") && is_url_with_password(d, i) { return .Some("URL with embedded password") }
+            if is_assignment(d, i) { return .Some("secret assignment") }
+            continue
+        }
+        if b == '-' {
+            if has(d, i, "-----BEGIN ") {
+                let end = run(d, i + 11, is_upper_or_space)
+                if end >= i + 22 && has(d, end - 11, "PRIVATE KEY-----") { return .Some("private key") }
+            }
+            continue
+        }
+        if i > 0 && is_word(d[i - 1]) { continue }
+        match b {
+            's' | 'r' => {
+                if has(d, i, "sk-") {
+                    let end = run(d, i + 3, is_name)
+                    if end >= i + 19 && has_digit(d, i + 3, end) { return .Some("API key") }
+                }
+                if (has(d, i + 1, "k_live_") || has(d, i + 1, "k_test_")) && run(d, i + 8, is_alnum) >= i + 24 { return .Some("Stripe key") }
+            }
+            'A' => {
+                if has(d, i, "AKIA") || has(d, i, "ASIA") {
+                    let end = run(d, i + 4, is_aws)
+                    if end == i + 20 && is_edge(d, end) { return .Some("AWS access key") }
+                }
+                if has(d, i, "AIza") && run(d, i + 4, is_name) >= i + 39 && is_edge(d, i + 39) { return .Some("Google API key") }
+            }
+            'g' => {
+                if has(d, i, "github_pat_") && run(d, i + 11, is_word) >= i + 31 { return .Some("GitHub token") }
+                if has(d, i, "gh") && has(d, i + 3, "_") && (d[i + 2] == 'p' || d[i + 2] == 'o' || d[i + 2] == 'u' || d[i + 2] == 's' || d[i + 2] == 'r')
+                    && run(d, i + 4, is_alnum) >= i + 24 { return .Some("GitHub token") }
+            }
+            'x' => {
+                if has(d, i, "xox") && has(d, i + 4, "-") && (d[i + 3] == 'b' || d[i + 3] == 'p' || d[i + 3] == 'o' || d[i + 3] == 'a' || d[i + 3] == 's')
+                    && run(d, i + 5, is_slack) >= i + 15 { return .Some("Slack token") }
+            }
+            'e' => { if has(d, i, "eyJ") && is_jwt(d, i) { return .Some("JWT") } }
+            'B' => {
+                if has(d, i, "Bearer") {
+                    let from = run(d, i + 6, is_blank)
+                    if from > i + 6 && run(d, from, is_bearer) >= from + 20 { return .Some("bearer token") }
+                }
+            }
+            _ => ()
+        }
+    }
+    .None
+}

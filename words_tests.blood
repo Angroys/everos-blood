@@ -1,0 +1,59 @@
+namespace everos
+
+priv fn key(word: str) -> u64 {
+    let keys = query_words(word)
+    if keys.len() == 1 { keys[0] } else { 0 }
+}
+
+priv fn count(text: str) -> u64 {
+    let d = std.bytes.of_str(text)
+    count_words(d, Range { from: 0, to: d.len() }, [], mut [])
+}
+
+test "words are lower case, without stop words or single characters" {
+    assert query_words("The Quick, quick FOX is a b c") == query_words("quick fox")
+    assert query_words("the of and these those being it's a") == []
+    assert key("Postgres") == key("postgres") && key("Postgres") != key("postgre")
+    assert key("abcdefghi") == key("ABCDEFGHI") && key("abcdefghi") != key("abcdefgih")
+}
+
+test "every stop word is dropped" {
+    let words = "the a an and or but if of to in on at by for with as is are was were be been being do does did has have had this that these those it its"
+    for w in words.split(" ") {
+        assert query_words(w) == []
+        assert w.len() == 1 || query_words("${w}x").len() == 1
+    }
+}
+
+test "numbers keep their decimals and percent sign" {
+    assert query_words("3.14 50% v1.2.3").len() == 3
+    assert key("3.14") != key("3.15")
+    assert key("C++") == key("c++") && key("C++") != 0 && query_words("c# c++").len() == 2 && query_words("C x++ x#") == []
+    assert query_words("50%") != query_words("50")
+    assert query_words("snake_case kebab-case") == query_words("snake case kebab")
+}
+
+test "letters outside ASCII are part of words" {
+    assert key("Café") == key("café") && key("café") != key("caf")
+    assert key("ПРИВЕТ") == key("привет") && key("привет") != 0
+    assert key("Straße") != 0
+}
+
+test "Chinese, Japanese and Korean text is split in pairs" {
+    assert query_words("北京大学").len() == 3
+    assert query_words("北京大学")[0] == key("北京")
+    assert key("猫") != 0 && query_words("コーヒー").len() == 3
+    assert query_words("서울 날씨") == [key("서울"), key("날씨")]
+    assert query_words("用Python写") == [key("用"), key("python"), key("写")]
+}
+
+test "counts every word, and repeated ones" {
+    assert count("red red blue, the green") == 4
+    assert count("") == 0
+    assert count("日本日本") == 3
+}
+
+test "bytes that aren't UTF-8 are skipped" {
+    let d: Vec<u8> = [0xFF, 'a', 'b', 0xC3, ' ', 'c', 'd', 0xE4]
+    assert count_words(d, Range { from: 0, to: d.len() }, [], mut []) == 2
+}

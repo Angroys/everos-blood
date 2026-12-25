@@ -1,0 +1,10 @@
+everos-blood
+
+A small rewrite in Blood of the local Markdown part of EverOS. The file format, tokenizer rules, stop words and
+secret patterns come from EverOS and were changed for this program.
+
+EverOS
+Copyright 2025 EverMind AI
+
+This product includes software developed by EverMind AI.
+Licensed under the Apache License, Version 2.0.

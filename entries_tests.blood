@@ -1,0 +1,67 @@
+namespace everos
+
+priv fn all_ids(text: str) -> str {
+    let d = std.bytes.of_str(text)
+    let ids: Vec<str> = []
+    let at: u64 = 0
+    while next_entry(d, at) is .Some(s) {
+        ids.push(std.bytes.to_str(s.id(d)) ?? "?")
+        at = s.end
+    }
+    std.text.join(ids, " ")
+}
+
+priv fn read(body: str) -> Memory {
+    let d = std.bytes.of_str("<!-- entry:x_1 -->\n$body\n<!-- /entry:x_1 -->")
+    if next_entry(d, 0) is .Some(s) { memory_at(d, s) } else { Memory { id: "none", time: "", subject: "", content: "" } }
+}
+
+test "finds entries by their markers" {
+    assert all_ids("a <!-- entry:a_1 -->x<!-- /entry:a_1 -->\n<!-- entry:b-2 --><!-- /entry:b-2 -->") == "a_1 b-2"
+    assert all_ids("<!-- entry: --> <!-- entry:a b --> <!-- entry:a") == ""
+    assert all_ids("<!-- entry:a --><!-- entry:b --><!-- /entry:b --><!-- /entry:a -->") == "a"
+    assert all_ids("") == "" && all_ids("<") == "" && all_ids("<!-- entry:a --><!-- /entry:a") == ""
+}
+
+test "an entry that is never closed doesn't hide the next one" {
+    assert all_ids("<!-- entry:a -->lost\n<!-- entry:b -->x<!-- /entry:b -->") == "b"
+}
+
+test "reads time, subject and content" {
+    let m = read("## x_1\n\n**owner_id**: me\n**timestamp**: 2026-01-02T03:04:05+00:00\n\n### Subject\nTea\n\n### Summary\nShort\n\n### Content\nGreen tea\n\n### Content\nmore\n")
+    assert m.id == "x_1" && m.time == "2026-01-02T03:04:05+00:00" && m.subject == "Tea"
+    assert m.content == "Green tea\n\n### Content\nmore"
+}
+
+test "text without headings is the content" {
+    let m = read("just a note\r\n")
+    assert m.content == "just a note" && m.subject == "" && m.time == ""
+    assert read("### Subject\nonly").subject == "only"
+    assert read("**timestamp**:").time == ""
+}
+
+test "finds the front matter" {
+    for (text, end) in [("---\na: 1\n---\nbody", 13u64), ("\u{feff}---\n---\nx", 11), ("---\r\n---\r\nx", 10), ("---\nnever", 0), ("text\n---\n", 0), ("", 0), ("---\n---", 7)] {
+        assert head_end(std.bytes.of_str(text)) == end
+    }
+}
+
+test "keeps front matter lines it doesn't know" {
+    let old = "---\nid: x\nentry_count: 3\nmine: [a, b]\n---\n"
+    let d = std.bytes.of_str(old)
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, d, d.len(), "me", "2026-01-02", 4, "now")
+    assert out.to_str()? == "---\nid: x\nentry_count: 4\nmine: [a, b]\nlast_appended_at: 'now'\n---\n"
+}
+
+test "quotes names that YAML would read as something else" {
+    for (name, want) in [("ann", "ann"), ("no", "'no'"), ("12", "'12'"), ("it's", "'it''s'"), ("a: b", "'a: b'"), ("-x", "'-x'"), ("Null", "'Null'")] {
+        assert yaml(name) == want
+    }
+}
+
+test "reads replaced ids" {
+    let d = std.bytes.of_str("---\ndeprecated_entries:\n  ep_1: ep_3\n  'ep_2': ep_3\nx:\n  ep_4: a\n---\n")
+    assert replaced_ids(d, d.len()) == ["ep_1", "ep_2"]
+    assert replaced_ids(d, 0) == []
+}
