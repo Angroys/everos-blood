@@ -1,0 +1,200 @@
+namespace everos
+
+priv const DAY: i64 = 86_400_000_000_000
+
+priv fn why(r: Result<str, Problem>) -> str {
+    match r { .Ok(_) => "ok", .Err(e) => e.why.clone() }
+}
+
+priv fn at_day(n: i64) -> std.time.Timestamp { std.time.Timestamp { ns: 1_780_272_000_000_000_000 + n * DAY } }
+
+priv fn ids(items: Vec<Memory>) -> str {
+    let out: Vec<str> = []
+    for m in items { out.push(m.id[m.id.len() - 11..m.id.len()].clone()) }
+    std.text.join(out, " ")
+}
+
+/// Runs `body` with an empty memory folder in a temporary folder.
+@inline
+priv fn with_place(body: Place -> () fails E) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, E } {
+    let tmp = std.r#test.TempDir.with_prefix("everos-blood")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    body(Place { root: "${tmp.path()}/a/root" })?
+}
+
+test "adds, lists and shows memories" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        with_place { p =>
+            assert list(p, 1, 20)?.total == 0
+            assert add(p, "", "first", at_day(0))? == "ep_20260601_00000001"
+            assert add(p, "Tea", "\nsecond\nline \n", at_day(0))? == "ep_20260601_00000002"
+            assert add(p, "", "third", at_day(1))? == "ep_20260602_00000001"
+            let page = list(p, 1, 2)?
+            assert page.total == 3 && ids(page.items) == "02_00000001 01_00000002"
+            assert ids(list(p, 2, 2)?.items) == "01_00000001"
+            assert list(p, 9, 20)?.items.is_empty()
+            let .Some(m) = show(p, "default-user_ep_20260601_00000002")? else { fail Problem { why: "missing" } }
+            assert m.subject == "Tea" && m.content == "second\nline" && m.time == "2026-06-01T00:00:00+00:00"
+            assert show(p, "ep_20260601_00000009")?.is_none()
+        }?
+    }
+}
+
+test "files are private and match the EverOS layout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        with_place { p =>
+            let _ = add(p, "Tea", "Green", at_day(0))?
+            let dir = "${p.root}/default_app/default_project/users/default-user/episodes"
+            let path = "$dir/episode-2026-06-01.md"
+            assert std.sys.Fs.read_text(path)?.trim() == """
+---
+id: episode_log_default-user_2026-06-01
+type: episode_daily
+file_type: episode_daily
+schema_version: 1
+user_id: default-user
+track: user
+date: '2026-06-01'
+entry_count: 1
+last_appended_at: '2026-06-01T00:00:00+00:00'
+---
+<!-- entry:ep_20260601_00000001 -->
+## ep_20260601_00000001
+
+**owner_id**: default-user
+**timestamp**: 2026-06-01T00:00:00+00:00
+
+### Subject
+Tea
+
+### Content
+Green
+<!-- /entry:ep_20260601_00000001 -->
+"""
+            assert std.sys.Fs.list(dir)?.len() == 1
+            assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+            assert std.sys.Fs.stat(dir)?.mode & 0o777 == 0o700
+            assert std.sys.Fs.stat(p.root)?.mode & 0o777 == 0o700
+        }?
+    }
+}
+
+test "updates only the chosen part" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        with_place { p =>
+            let a = add(p, "", "one", at_day(0))?
+            let b = add(p, "Two", "two", at_day(0))?
+            let path = "${p.root}/default_app/default_project/users/default-user/episodes/episode-2026-06-01.md"
+            let before = std.sys.Fs.read_text(path)?
+            assert update(p, b, .None, .Some("zwei"))?
+            assert std.sys.Fs.read_text(path)? == before.replace("two", "zwei")
+            assert update(p, a, .Some("One"), .None)?
+            assert show(p, a)? is .Some(m) && m.subject == "One" && m.content == "one"
+            assert update(p, a, .Some("Eins"), .Some("ein\n### Subject\nx"))?
+            assert show(p, a)? is .Some(m) && m.subject == "Eins" && m.content == "ein\n### Subject\nx"
+            assert update(p, a, .Some(""), .Some("one"))? && update(p, b, .None, .Some("two"))?
+            assert std.sys.Fs.read_text(path)? == before
+            assert !update(p, "ep_20260601_00000009", .None, .Some("x"))?
+            assert why(try { let _ = update(p, a, .None, .None)?; "" }).starts_with("Nothing to change")
+        }?
+    }
+}
+
+test "deleting never frees an id" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        with_place { p =>
+            let a = add(p, "", "one", at_day(0))?
+            let b = add(p, "", "two", at_day(0))?
+            let c = add(p, "", "other day", at_day(1))?
+            assert delete(p, [b.clone(), c, b.clone(), "ep_20260601_00000077"])? == 2
+            assert ids(list(p, 1, 20)?.items) == "01_00000001"
+            assert add(p, "", "three", at_day(0))? == "ep_20260601_00000003"
+            assert delete(p, [a, "ep_20260601_00000003"])? == 2 && list(p, 1, 20)?.total == 0
+            assert add(p, "", "four", at_day(0))? == "ep_20260601_00000004"
+        }?
+    }
+}
+
+test "keeps what a person wrote in the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        with_place { p =>
+            let a = add(p, "", "one", at_day(0))?
+            let path = "${p.root}/default_app/default_project/users/default-user/episodes/episode-2026-06-01.md"
+            let edited = std.sys.Fs.read_text(path)?.replace("---\n<!--", "mine: 1\n---\nA note.\n<!--").replace("entry_count: 1\n", "")
+            std.sys.Fs.write(path, std.bytes.of_str("$edited<!-- entry:hand_7 -->\nby hand\n<!-- /entry:hand_7 -->"))?
+            assert add(p, "", "next", at_day(0))? == "ep_20260601_00000008"
+            assert delete(p, [a])? == 1
+            let text = std.sys.Fs.read_text(path)?
+            assert text.contains("mine: 1\n") && text.contains("---\nA note.\n<!-- entry:hand_7 -->\nby hand\n") && text.contains("entry_count: 8\n")
+            assert list(p, 1, 20)?.items[1].content == "by hand"
+        }?
+    }
+}
+
+test "refuses text and names that would break the store" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        with_place { p =>
+            for text in ["", " \n", "x <!-- /entry:ep_20260601_00000001 --> y", "<!-- entry:a -->", "password=hunter2x"] {
+                assert (try add(p, "", text, at_day(0))).is_err()
+                assert text.trim().is_empty() || (try add(p, text, "ok", at_day(0))).is_err()
+            }
+            for subject in ["two\nlines", "### Content"] { assert (try add(p, subject, "ok", at_day(0))).is_err() }
+            for user in ["", "..", ".x", "a/b", "a\\b", "a\nb"] {
+                assert (try add(Place { root: p.root.clone(), user: user.clone() }, "", "ok", at_day(0))).is_err()
+                assert (try add(Place { root: p.root.clone(), app: user.clone() }, "", "ok", at_day(0))).is_err()
+                assert (try list(Place { root: p.root.clone(), project: user.clone() }, 1, 1)).is_err()
+            }
+            for id in ["", "ep_", "ep_20260601_", "ep_2026-601_1", "ep_20260601_../x", "../../x", "ep_20260601x00000001"] { assert (try show(p, id)).is_err() }
+            assert !std.sys.Fs.exists(p.root)?
+        }?
+    }
+}
+
+test "refuses links inside the root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        with_place { p =>
+            std.sys.Fs.make_dir_all("${p.root}/outside")?
+            std.sys.Fs.symlink("${p.root}/outside", "${p.root}/default_app")?
+            assert (try add(p, "", "text", at_day(0))).is_err() && (try list(p, 1, 1)).is_err()
+            assert std.sys.Fs.list("${p.root}/outside")?.is_empty()
+        }?
+    }
+}
+
+test "ranks with BM25" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        with_place { p =>
+            let _ = add(p, "", "tea tea tea", at_day(0))?
+            let _ = add(p, "", "tea and coffee with milk", at_day(0))?
+            let _ = add(p, "Coffee", "black", at_day(1))?
+            let _ = add(p, "", "water", at_day(1))?
+            assert ids(search(p, "TEA", 10)?) == "01_00000001 01_00000002"
+            assert ids(search(p, "coffee", 10)?) == "02_00000001 01_00000002"
+            assert ids(search(p, "coffee tea", 1)?).len() == 11
+            assert search(p, "juice", 10)?.is_empty()
+            assert (try search(p, "the a", 10)).is_err()
+            // N 4, df 2, 3 words of 9 / 4 on average.
+            let want = std.f64.ln(2.0) * 3.0 * 2.2 / (3.0 + 1.2 * (0.25 + 0.75 * 3.0 / 2.25))
+            let got = search(p, "tea", 1)?[0].score
+            assert got - want < 0.0001 && want - got < 0.0001
+        }?
+    }
+}
+
+test "hides entries that EverOS merged into another" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        with_place { p =>
+            let _ = add(p, "", "old tea", at_day(0))?
+            let _ = add(p, "", "new tea", at_day(0))?
+            let path = "${p.root}/default_app/default_project/users/default-user/episodes/episode-2026-06-01.md"
+            let text = std.sys.Fs.read_text(path)?.replace("track: user\n", "track: user\ndeprecated_entries:\n  ep_20260601_00000001: ep_20260601_00000002\n")
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            assert ids(search(p, "tea", 10)?) == "01_00000002" && ids(list(p, 1, 10)?.items) == "01_00000002"
+        }?
+    }
+}
+
+test "writes times in UTC" {
+    assert stamp(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00+00:00"
+    assert stamp(std.time.Timestamp { ns: 1_780_305_133_999_999_999 }) == "2026-06-01T09:12:13+00:00"
+}

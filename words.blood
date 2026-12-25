@@ -1,0 +1,144 @@
+/// Splits text into search words and gives each one a 64-bit key, so no word is ever copied.
+///
+/// ASCII words follow the default tokenizer of EverOS: letters and digits, with an optional
+/// `.digits` and `%` (`3.14`, `50%`), `C++` and `C#`, lower case, two characters or more, without stop words.
+/// Chinese, Japanese and Korean text is split into overlapping pairs of characters.
+namespace everos
+
+/// Marks a key as a hash, so it can't equal a short word that is its own key.
+const HASHED: u64 = 0x8000_0000_0000_0000
+const PRIME: u64 = 0x9E37_79B9_7F4A_7C15
+
+@derive(Copy, Eq)
+priv enum Script { None, Han, Kana, Hangul }
+
+/// A position in text. `next` answers the following word's key.
+@derive(Copy)
+struct Words {
+    at: u64
+    end: u64
+    priv pair: Script = .None
+}
+
+priv fn script_of(c: u32) -> Script {
+    if c < 0x3041 { return .None }
+    if c <= 0x30FF { return if c == 0x30FB || (c >= 0x3097 && c <= 0x309C) { .None } else { .Kana } }
+    if (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3FFFF) { return .Han }
+    if c >= 0xAC00 && c <= 0xD7A3 { return .Hangul }
+    if c >= 0xFF66 && c <= 0xFF9F { return .Kana }
+    .None
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The lower case of an ASCII letter or digit, or 0 for any other byte.
+@inline
+priv fn word_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b } else if b >= 'A' && b <= 'Z' { b + 32 } else if b >= '0' && b <= '9' { b } else { 0 }
+}
+
+@inline
+@overflow(wrap)
+priv fn mix(key: u64, c: u64) -> u64 { key * PRIME + c }
+
+/// The English stop words of EverOS. A word of up to eight ASCII bytes is its own key:
+/// `the` is 0x746865.
+priv fn is_stop_word(key: u64) -> bool {
+    match key {
+        0x746865 | 0x616e | 0x616e64 | 0x6f72 | 0x627574 | 0x6966 | 0x6f66 | 0x746f | 0x696e | 0x6f6e => true
+        0x6174 | 0x6279 | 0x666f72 | 0x77697468 | 0x6173 | 0x6973 | 0x617265 | 0x776173 | 0x77657265 => true
+        0x6265 | 0x6265656e | 0x6265696e67 | 0x646f | 0x646f6573 | 0x646964 | 0x686173 | 0x68617665 | 0x686164 => true
+        0x74686973 | 0x74686174 | 0x7468657365 | 0x74686f7365 | 0x6974 | 0x697473 => true
+        _ => false
+    }
+}
+
+/// The next word's key, or 0 at the end. `d` must be valid UTF-8 up to `w.end`; bytes that
+/// aren't are skipped.
+fn Words.next(mut w: Words, d: [u8]) -> u64 {
+    let end = w.end
+    let at = w.at
+    while at < end {
+        let b = d[at]
+        let first = word_byte(b)
+        if first == 0 && b < 128 { at += 1; continue }
+        if first == 0 {
+            let c = std.bytes.decode_utf8_at(d[0..end], at) catch { std.Malformed { .. } => { at += 1; continue } }
+            let script = script_of(c.c)
+            if script is .None {
+                if !std.text.is_alphanumeric(c.c) { at += c.len; continue }
+            } else {
+                let after = at_char(d, at + c.len, end)
+                let joined = at + c.len < end && script_of(after) == script
+                let was = w.pair
+                w.pair = if joined { script } else { .None }
+                at += c.len
+                if !joined && was == script { continue }
+                w.at = at
+                let key = mix(PRIME, c.c.to_u64())
+                return (if joined { mix(key, after.to_u64()) } else { key }) | HASHED
+            }
+        }
+        // A word: ASCII letters and digits, or letters of any other script written with spaces.
+        let key: u64 = 0
+        let n: u64 = 0
+        let wide = false
+        while at < end {
+            let c = word_byte(d[at])
+            if c != 0 {
+                key = if n < 8 { key << 8 | c.to_u64() } else { mix(key, c.to_u64()) }
+                at += 1
+            } else {
+                if d[at] < 128 { break }
+                let u = std.bytes.decode_utf8_at(d[0..end], at) catch { std.Malformed { .. } => break }
+                if !(script_of(u.c) is .None) || !std.text.is_alphanumeric(u.c) { break }
+                key = mix(key, std.text.lower_char(u.c).to_u64())
+                wide = true
+                at += u.len
+            }
+            n += 1
+        }
+        if !wide && at < end && (d[at] == '.' || d[at] == '%') {
+            if at + 1 < end && d[at] == '.' && is_digit(d[at + 1]) {
+                loop {
+                    key = if n < 8 { key << 8 | d[at].to_u64() } else { mix(key, d[at].to_u64()) }
+                    n += 1
+                    at += 1
+                    if at >= end || !is_digit(d[at]) { break }
+                }
+            }
+            if at < end && d[at] == '%' {
+                key = if n < 8 { key << 8 | '%' } else { mix(key, '%') }
+                n += 1
+                at += 1
+            }
+        }
+        if n == 1 && key == 'c' && has(d[0..end], at, "++") { key = 0x632B2B; n = 3; at += 2 }
+        else if n == 1 && key == 'c' && at < end && d[at] == '#' { key = 0x6323; n = 2; at += 1 }
+        if n < 2 { continue }
+        if wide || n > 8 { key |= HASHED } else if n < 6 && is_stop_word(key) { continue }
+        w.at = at
+        return key
+    }
+    w.at = end
+    0
+}
+
+priv fn at_char(d: [u8], at: u64, end: u64) -> u32 {
+    if at >= end || d[at] < 128 { return 0 }
+    let c = std.bytes.decode_utf8_at(d[0..end], at) catch { std.Malformed { .. } => return 0 }
+    c.c
+}
+
+/// The different words of a query, in order.
+fn query_words(text: str) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    let d = std.bytes.of_str(text)
+    let w = Words { at: 0, end: d.len() }
+    loop {
+        let key = w.next(d)
+        if key == 0 { break keys }
+        if !keys.contains(key) { keys.push(key) }
+    }
+}

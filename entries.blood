@@ -1,0 +1,214 @@
+/// The Markdown format of EverOS daily episode files: YAML front matter, then entries between
+/// `<!-- entry:ID -->` and `<!-- /entry:ID -->` comments.
+namespace everos
+
+const OPEN: str = "<!-- entry:"
+const CLOSE: str = "<!-- /entry:"
+const STOP: str = " -->"
+
+/// Byte offsets of one entry in its file.
+@derive(Copy)
+struct Span {
+    start: u64
+    /// Where the opening comment ends, and the closing one starts.
+    from: u64
+    to: u64
+    end: u64
+}
+
+@derive(Copy)
+struct Range { from: u64 = 0, to: u64 = 0 }
+
+/// Offsets of an entry's parts. `subject` and `time` can be empty.
+@derive(Copy)
+struct Parts {
+    time: Range = Range {}
+    subject: Range = Range {}
+    content: Range = Range {}
+}
+
+fn Span.id(s: Span, d: [u8]) -> [u8] from { d } { d[s.start + OPEN.len()..s.from - STOP.len()] }
+
+priv fn is_id_byte(b: u8) -> bool { is_name(b) }
+
+/// The first complete entry at or after `at`. An entry that is never closed is skipped, so one
+/// bad edit doesn't hide the entries after it.
+fn next_entry(d: [u8], at: u64) -> Option<Span> {
+    let n = d.len()
+    let i = at
+    while i < n {
+        i = std.bytes.find_byte(d, i, n, '<')
+        if i >= n { return .None }
+        if !has(d, i, OPEN) { i += 1; continue }
+        let id = i + OPEN.len()
+        let id_end = id
+        while id_end < n && is_id_byte(d[id_end]) { id_end += 1 }
+        if id_end == id || !has(d, id_end, STOP) { i = id; continue }
+        let from = id_end + STOP.len()
+        let j = from
+        while j < n {
+            j = std.bytes.find_byte(d, j, n, '<')
+            if j >= n { break }
+            let after = j + CLOSE.len() + (id_end - id)
+            if has(d, j, CLOSE) && has(d, after, STOP) && d[j + CLOSE.len()..after].eq(d[id..id_end]) {
+                return .Some(Span { start: i, from, to: j, end: after + STOP.len() })
+            }
+            j += 1
+        }
+        i = from
+    }
+    .None
+}
+
+/// Where the line after `at` starts.
+priv fn line_end(d: [u8], at: u64, end: u64) -> u64 {
+    let i = std.bytes.find_byte(d, at, end, '\n')
+    if i < end { i + 1 } else { end }
+}
+
+/// `d[from..to]` without blank lines before it or white space after it.
+priv fn trim(d: [u8], from: u64, to: u64) -> Range {
+    let a = from
+    let b = to
+    while b > a && is_blank(d[b - 1]) { b -= 1 }
+    while a < b && (d[a] == '\n' || d[a] == '\r') { a += 1 }
+    Range { from: a, to: b }
+}
+
+priv fn is_heading(d: [u8], from: u64, to: u64, title: str) -> bool {
+    let end = trim(d, from, to).to
+    let i = run(d, from + 3, is_blank)
+    end == i + title.len() && has(d, i, title)
+}
+
+/// Finds the time, subject and content. The content is everything after `### Content`, or the
+/// whole text when a person wrote the entry without that heading.
+fn parts(d: [u8], s: Span) -> Parts {
+    let p = Parts { content: trim(d, s.from, s.to) }
+    let at = s.from
+    let subject_from: u64 = 0
+    let sections = false
+    while at < s.to {
+        let next = line_end(d, at, s.to)
+        if has(d, at, "### ") {
+            if subject_from > 0 { p.subject = trim(d, subject_from, at); subject_from = 0 }
+            if is_heading(d, at, next, "Content") { p.content = trim(d, next, s.to); return p }
+            if is_heading(d, at, next, "Subject") && p.subject.to == 0 { subject_from = next }
+            sections = true
+        } else if !sections && has(d, at, "**timestamp**:") {
+            let end = trim(d, at, next).to
+            let from = run(d, at + 14, is_blank)
+            if from < end { p.time = Range { from, to: end } }
+        }
+        at = next
+    }
+    if subject_from > 0 { p.subject = trim(d, subject_from, s.to) }
+    p
+}
+
+/// Where the front matter ends: just past the line that closes it, or 0 without one.
+fn head_end(d: [u8]) -> u64 {
+    let at: u64 = if has(d, 0, "\u{feff}") { 3 } else { 0 }
+    if !has(d, at, "---\n") && !has(d, at, "---\r\n") { return 0 }
+    at = line_end(d, at, d.len())
+    while at < d.len() {
+        let next = line_end(d, at, d.len())
+        if has(d, at, "---") && run(d, at + 3, is_blank) >= next { return next }
+        at = next
+    }
+    0
+}
+
+/// The number of ID `..._NNNNNNNN`, or 0.
+fn sequence(id: [u8]) -> u64 {
+    let i = id.len()
+    while i > 0 && is_digit(id[i - 1]) { i -= 1 }
+    std.bytes.parse_u64(id, 10, mut i) ?? 0
+}
+
+/// The number on the front matter line `entry_count:`, or 0.
+fn entry_count(d: [u8], head: u64) -> u64 {
+    let at: u64 = 0
+    while at < head {
+        if has(d, at, "entry_count:") {
+            let i = run(d, at + 12, is_blank)
+            return std.bytes.parse_u64(d, 10, mut i) ?? 0
+        }
+        at = line_end(d, at, head)
+    }
+    0
+}
+
+/// Ids that EverOS replaced with a merged entry (`deprecated_entries` in the front matter).
+fn replaced_ids(d: [u8], head: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    let at: u64 = 0
+    let inside = false
+    while at < head {
+        let next = line_end(d, at, head)
+        if inside && d[at] == ' ' {
+            let from = run(d, at, is_blank)
+            if from < next && (d[from] == '\'' || d[from] == '"') { from += 1 }
+            let to = run(d, from, is_id_byte)
+            if to > from && to < next { ids.push(std.bytes.to_str(d[from..to]) ?? "") }
+        } else {
+            inside = has(d, at, "deprecated_entries:")
+        }
+        at = next
+    }
+    ids
+}
+
+fn is_replaced(ids: Vec<str>, id: [u8]) -> bool {
+    for x in ids { if x.len() == id.len() && has(id, 0, x) { return true } }
+    false
+}
+
+/// `s` as a YAML scalar, quoted unless it's plainly a word.
+priv fn yaml(s: str) -> str {
+    let plain = s.len() > 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(is_word(b) || (b == '-' && i > 0)) || (i == 0 && is_digit(b)) { plain = false }
+    }
+    for word in ["y", "n", "yes", "no", "on", "off", "true", "false", "null"] { if std.text.eq_fold(s, word) { plain = false } }
+    if plain { s.clone() } else { "'${s.replace("'", "''")}'" }
+}
+
+/// Writes the front matter with `count` entries. Lines this program doesn't know stay as they are.
+fn push_head(mut out: std.bytes.Bytes, d: [u8], head: u64, user: str, day: str, count: u64, now: str) {
+    if head == 0 {
+        out.push_str("---\nid: ${yaml("episode_log_${user}_$day")}\ntype: episode_daily\nfile_type: episode_daily\nschema_version: 1\nuser_id: ${yaml(user)}\ntrack: user\ndate: '$day'\nentry_count: $count\nlast_appended_at: '$now'\n---\n")
+        return
+    }
+    let at: u64 = 0
+    let counted = false
+    let stamped = false
+    while at < head {
+        let next = line_end(d, at, head)
+        if has(d, at, "entry_count:") {
+            out.push_str("entry_count: $count\n")
+            counted = true
+        } else if now.len() > 0 && has(d, at, "last_appended_at:") {
+            out.push_str("last_appended_at: '$now'\n")
+            stamped = true
+        } else {
+            if next == head {
+                if !counted { out.push_str("entry_count: $count\n") }
+                if !stamped && now.len() > 0 { out.push_str("last_appended_at: '$now'\n") }
+            }
+            out.push_bytes(d[at..next])
+        }
+        at = next
+    }
+    if d[head - 1] != '\n' { out.push_byte('\n') }
+}
+
+/// Writes one entry the way EverOS renders it.
+fn push_entry(mut out: std.bytes.Bytes, id: str, user: str, time: str, subject: str, content: str) {
+    out.push_str("<!-- entry:$id -->\n## $id\n\n**owner_id**: $user\n**timestamp**: $time\n")
+    if subject.len() > 0 { out.push_str("\n### Subject\n"); out.push_str(subject); out.push_str("\n") }
+    out.push_str("\n### Content\n")
+    out.push_str(content)
+    out.push_str("\n<!-- /entry:$id -->\n")
+}

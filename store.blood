@@ -1,0 +1,490 @@
+/// Memory files on disk. Every change holds a lock on `ROOT/.lock`, reads the file again,
+/// writes a new copy next to it, and renames that over the old one. Readers need no lock.
+namespace everos
+
+/// A message for the user.
+@derive(Show)
+struct Problem { why: str }
+
+/// Whose memories, and where. Folders are laid out as in EverOS.
+struct Place {
+    root: str
+    app: str = "default"
+    project: str = "default"
+    user: str = "default-user"
+}
+
+struct Memory {
+    id: str
+    time: str
+    subject: str
+    content: str
+    score: f64 = 0.0
+}
+
+struct Page {
+    total: u64
+    items: Vec<Memory>
+}
+
+const MAX_CONTENT: u64 = 1_048_576
+const MAX_SUBJECT: u64 = 1000
+
+priv fn io(e: std.sys.IoError) -> Problem { Problem { why: "${e.path}: ${e.kind}" } }
+
+/// Names become folders, so they can't hold separators or lead out of the root.
+fn check_name(kind: str, name: str) fails { Problem } {
+    let bad = name.is_empty() || name.len() > 200 || name.starts_with(".")
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == '/' || b == '\\' || b == ':' { bad = true }
+    }
+    if bad { fail Problem { why: "The $kind name is not usable: use 1 to 200 characters, without / \\ : or a leading dot." } }
+}
+
+fn Place.check(p: Place) fails { Problem } {
+    if p.root.is_empty() { fail Problem { why: "No memory folder: set --root or EVEROS_BLOOD_ROOT." } }
+    check_name("app", p.app)?
+    check_name("project", p.project)?
+    check_name("user", p.user)?
+}
+
+priv fn Place.folders(p: Place) -> Vec<str> {
+    let app = if p.app == "default" { "default_app" } else { p.app.clone() }
+    let project = if p.project == "default" { "default_project" } else { p.project.clone() }
+    [app, project, "users", p.user.clone(), "episodes"]
+}
+
+/// The folder with this user's files, or `None` when there is none yet and `make` is off. Refuses
+/// links below the root, which could lead out of it.
+priv fn folder(p: Place, make: bool) -> Option<str> needs { std.sys.Fs } fails { Problem } {
+    let dir = p.root.clone()
+    try {
+        for name in p.folders() {
+            dir = std.path.join(dir, name)
+            if make { std.sys.Fs.create_dir_mode(dir, 448) catch { e => if !(e.kind is .Exists) { fail e } } }
+            let st = std.sys.Fs.lstat(dir) catch { e => if e.kind is .NotFound { return .None } else { fail e } }
+            if !(st.kind is .Dir) { fail Problem { why: "$dir is not a real folder." } }
+        }
+        .Some(dir)
+    } catch {
+        std.sys.IoError { path, kind } => fail Problem { why: "$path: $kind" }
+        Problem { why } => fail Problem { why }
+    }
+}
+
+priv fn read_file(path: str, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Problem } {
+    into.clear()
+    try { std.sys.Fs.read_into(path, mut into)?; true } catch { e => if e.kind is .NotFound { false } else { fail io(e) } }
+}
+
+/// Puts `pieces` in a new file that takes the place of `path`, readable only by its owner.
+priv fn save(path: str, a: [u8], b: [u8], c: [u8]) needs { std.sys.Fs } fails { Problem } {
+    let file = std.sys.AtomicFile.create(path, 384) catch { e => fail io(e) }
+    let wrong: Option<std.sys.IoError> = try {
+        file.write_all(a)?
+        file.write_all(b)?
+        file.write_all(c)?
+        .None
+    } catch { e => .Some(e) }
+    if wrong is .Some(e) {
+        file.abort()
+        fail io(e)
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Ordered) catch { e => fail io(e) }
+}
+
+priv fn lock_path(p: Place) -> str { std.path.join(p.root, ".lock") }
+
+/// Creates the root for its owner only.
+priv fn make_root(p: Place) needs { std.sys.Fs } fails { Problem } {
+    try {
+        if std.sys.Fs.exists(p.root)? { return }
+        let parent = std.path.parent(p.root) ?? ""
+        if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.Fs.create_dir_mode(p.root, 448) catch { e => if !(e.kind is .Exists) { fail e } }
+    } catch { e => fail io(e) }
+}
+
+/// Checks text for a memory and answers it without outer blank lines.
+fn clean_content(text: str) -> str fails { Problem } {
+    let d = std.bytes.of_str(text)
+    let r = trim(d, 0, d.len())
+    let content = text[r.from..r.to].clone()
+    if content.is_empty() { fail Problem { why: "The memory has no text." } }
+    if content.len() > MAX_CONTENT { fail Problem { why: "The memory is longer than 1 MB." } }
+    check_text(content)?
+    content
+}
+
+fn clean_subject(text: str) -> str fails { Problem } {
+    let subject = text.trim().clone()
+    if subject.len() > MAX_SUBJECT { fail Problem { why: "The subject is longer than 1000 bytes." } }
+    if subject.contains("\n") || subject.contains("\r") || subject.starts_with("#") { fail Problem { why: "The subject must be one line and can't start with #." } }
+    check_text(subject)?
+    subject
+}
+
+priv fn check_text(text: str) fails { Problem } {
+    if text.contains(OPEN) || text.contains(CLOSE) { fail Problem { why: "The text holds an entry marker (<!-- entry: or <!-- /entry:), which would break the memory file." } }
+    if find_secret(text) is .Some(kind) {
+        fail Problem { why: "Blocked: the text seems to hold a secret ($kind). Save where it is kept instead, or remove it." }
+    }
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `2026-06-01T09:12:13+00:00`, as EverOS writes it.
+fn stamp(t: std.time.Timestamp) -> str {
+    let s = std.time.utc(t)
+    let secs = t.ns / 1_000_000_000
+    let day = (if secs % 86_400 < 0 { secs % 86_400 + 86_400 } else { secs % 86_400 }).to_u64()
+    "${std.time.format_date(s.date)}T${two(day / 3600)}:${two(day / 60 % 60)}:${two(day % 60)}+00:00"
+}
+
+/// Adds a memory to the file for the day of `now` (UTC) and answers its id.
+fn add(p: Place, subject: str, content: str, now: std.time.Timestamp) -> str needs { std.sys.Fs } fails { Problem } {
+    p.check()?
+    let text = clean_content(content)?
+    let title = clean_subject(subject)?
+    let time = stamp(now)
+    let day = time[0..10].clone()
+    make_root(p)?
+    try {
+        std.sys.Fs.with_lock(lock_path(p), .Exclusive) { =>
+            let dir = folder(p, true)? ?? ""
+            let path = std.path.join(dir, "episode-$day.md")
+            let old = std.bytes.Bytes.new()
+            let _ = read_file(path, mut old)?
+            let d = old.view_of()
+            let head = head_end(d)
+            // Never reuse a number, even if a person changed the count or removed an entry.
+            let last = entry_count(d, head)
+            let at = head
+            while next_entry(d, at) is .Some(s) {
+                last = std.num.max(last, sequence(s.id(d)))
+                at = s.end
+            }
+            let digits = "${last + 1}"
+            let id = "ep_${day.replace("-", "")}_${"00000000"[0..8 - std.num.min(8, digits.len())]}$digits"
+            let start = std.bytes.Bytes.new()
+            push_head(mut start, d, head, p.user, day, last + 1, time)
+            let entry = std.bytes.Bytes.new()
+            if d.len() > head && d[d.len() - 1] != '\n' { entry.push_byte('\n') }
+            push_entry(mut entry, id, p.user, time, title, text)
+            save(path, start.view_of(), d[head..d.len()], entry.view_of())?
+            id
+        }?
+    } catch {
+        std.sys.IoError { path, kind } => fail Problem { why: "$path: $kind" }
+        Problem { why } => fail Problem { why }
+    }
+}
+
+/// Accepts `ep_20260601_00000001`, with or without `USER_` before it as EverOS shows it, and
+/// answers the short id and its file name.
+fn parse_id(p: Place, raw: str) -> (str, str) fails { Problem } {
+    let prefix = "${p.user}_"
+    let id = if raw.starts_with(prefix) { raw[prefix.len()..raw.len()].clone() } else { raw.clone() }
+    let good = id.len() >= 13 && id.len() <= 40 && id.starts_with("ep_") && id.byte(11) == '_'
+    if good { for i in 3..id.len() { if i != 11 && !is_digit(id.byte(i)) { good = false } } }
+    if !good { fail Problem { why: "Not a memory id: use one that list or search shows, like ep_20260601_00000001." } }
+    let name = "episode-${id[3..7]}-${id[7..9]}-${id[9..11]}.md"
+    (id, name)
+}
+
+priv fn find_entry(d: [u8], id: str) -> Option<Span> {
+    let at = head_end(d)
+    while next_entry(d, at) is .Some(s) {
+        let found = s.id(d)
+        if found.len() == id.len() && has(found, 0, id) { return .Some(s) }
+        at = s.end
+    }
+    .None
+}
+
+priv fn text_of(d: [u8], r: Range) -> str { std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(d[r.from..r.to].to_vec())) }
+
+priv fn memory_at(d: [u8], s: Span) -> Memory {
+    let q = parts(d, s)
+    Memory {
+        id: std.bytes.to_str(s.id(d)) ?? "",
+        time: text_of(d, q.time),
+        subject: text_of(d, q.subject),
+        content: text_of(d, q.content),
+    }
+}
+
+fn show(p: Place, raw: str) -> Option<Memory> needs { std.sys.Fs } fails { Problem } {
+    p.check()?
+    let (id, name) = parse_id(p, raw)?
+    let .Some(dir) = folder(p, false)? else { return .None }
+    let file = std.bytes.Bytes.new()
+    if !read_file(std.path.join(dir, name), mut file)? { return .None }
+    let d = file.view_of()
+    let .Some(s) = find_entry(d, id) else { return .None }
+    .Some(memory_at(d, s))
+}
+
+/// Replaces the content, the subject, or both. Every other byte of the file stays the same.
+/// Answers whether the memory exists.
+fn update(p: Place, raw: str, subject: Option<str>, content: Option<str>) -> bool needs { std.sys.Fs } fails { Problem } {
+    p.check()?
+    let (id, name) = parse_id(p, raw)?
+    let text: Option<str> = if content is .Some(t) { .Some(clean_content(t)?) } else { .None }
+    let title: Option<str> = if subject is .Some(t) { .Some(clean_subject(t)?) } else { .None }
+    if text.is_none() && title.is_none() { fail Problem { why: "Nothing to change: give new text or a subject." } }
+    if folder(p, false)?.is_none() { return false }
+    try {
+        std.sys.Fs.with_lock(lock_path(p), .Exclusive) { =>
+            let .Some(dir) = folder(p, false)? else { return false }
+            let path = std.path.join(dir, name)
+            let old = std.bytes.Bytes.new()
+            if !read_file(path, mut old)? { return false }
+            let d = old.view_of()
+            let .Some(s) = find_entry(d, id) else { return false }
+            let entry = std.bytes.Bytes.new()
+            push_changed(mut entry, d, s, title, text)
+            save(path, d[0..s.start], entry.view_of(), d[s.end..d.len()])?
+            true
+        }?
+    } catch {
+        std.sys.IoError { path, kind } => fail Problem { why: "$path: $kind" }
+        Problem { why } => fail Problem { why }
+    }
+}
+
+/// Writes entry `s` with a new subject, content, or both.
+priv fn push_changed(mut out: std.bytes.Bytes, d: [u8], s: Span, subject: Option<str>, content: Option<str>) {
+    let q = parts(d, s)
+    let at = s.start
+    if subject is .Some(new) {
+        // The lines of `### Subject` go, and the new ones take their place before `### Content`.
+        let heading = section_start(d, s, "Subject")
+        let next = section_start(d, s, "Content")
+        let from = heading ?? next ?? q.content.from
+        out.push_bytes(d[at..from])
+        if new.len() > 0 { out.push_str("### Subject\n"); out.push_str(new); out.push_str("\n\n") }
+        at = if heading is .Some(h) { section_end(d, s, h) } else { from }
+        if next.is_none() && at < q.content.from { at = q.content.from }
+        if next.is_none() { out.push_str("### Content\n") }
+    }
+    if content is .Some(new) {
+        out.push_bytes(d[at..q.content.from])
+        out.push_str(new)
+        at = q.content.to
+    }
+    out.push_bytes(d[at..s.end])
+}
+
+/// Where the line `### TITLE` starts, looking no further than `### Content`.
+priv fn section_start(d: [u8], s: Span, title: str) -> Option<u64> {
+    let at = s.from
+    while at < s.to {
+        let next = line_end(d, at, s.to)
+        if has(d, at, "### ") {
+            if is_heading(d, at, next, title) { return .Some(at) }
+            if is_heading(d, at, next, "Content") { return .None }
+        }
+        at = next
+    }
+    .None
+}
+
+/// Where the section after the one at `at` starts.
+priv fn section_end(d: [u8], s: Span, at: u64) -> u64 {
+    let i = line_end(d, at, s.to)
+    while i < s.to && !has(d, i, "### ") { i = line_end(d, i, s.to) }
+    i
+}
+
+/// Deletes memories and answers how many there were. Checks every id before it changes a file.
+fn delete(p: Place, raw: Vec<str>) -> u64 needs { std.sys.Fs } fails { Problem } {
+    p.check()?
+    let ids: Vec<(str, str)> = []
+    for r in raw { ids.push(parse_id(p, r)?) }
+    if folder(p, false)?.is_none() { return 0 }
+    try {
+        std.sys.Fs.with_lock(lock_path(p), .Exclusive) { =>
+            let gone: u64 = 0
+            let .Some(dir) = folder(p, false)? else { return 0 }
+            let old = std.bytes.Bytes.new()
+            for i in 0..ids.len() {
+                let name = ids[i].1.clone()
+                let seen = false
+                for j in 0..i { if ids[j].1 == name { seen = true } }
+                if seen { continue }
+                let path = std.path.join(dir, name)
+                if !read_file(path, mut old)? { continue }
+                let d = old.view_of()
+                let head = head_end(d)
+                let last = entry_count(d, head)
+                let kept = std.bytes.Bytes.new()
+                let removed: u64 = 0
+                let at = head
+                let from = head
+                while next_entry(d, at) is .Some(s) {
+                    at = s.end
+                    let id = s.id(d)
+                    last = std.num.max(last, sequence(id))
+                    let drop = false
+                    for x in ids { if x.0.len() == id.len() && has(id, 0, x.0) { drop = true } }
+                    if !drop { continue }
+                    if removed == 0 { kept.reserve(d.len() - head - (s.end - s.start)) }
+                    kept.push_bytes(d[from..s.start])
+                    from = if s.end < d.len() && d[s.end] == '\n' { s.end + 1 } else { s.end }
+                    removed += 1
+                }
+                if removed == 0 { continue }
+                let start = std.bytes.Bytes.new()
+                // The count stays, so a later memory never gets a deleted one's id.
+                if head > 0 { push_head(mut start, d, head, p.user, "", last, "") }
+                save(path, start.view_of(), kept.view_of(), d[from..d.len()])?
+                gone += removed
+            }
+            gone
+        }?
+    } catch {
+        std.sys.IoError { path, kind } => fail Problem { why: "$path: $kind" }
+        Problem { why } => fail Problem { why }
+    }
+}
+
+/// This user's files, newest day first.
+priv fn files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let entries = std.sys.Fs.list(dir) catch { e => fail io(e) }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind is .File && e.name.starts_with("episode-") && e.name.ends_with(".md") { names.push(e.name.clone()) }
+    }
+    names.sort_unstable_by { a, b => b.cmp(a) }
+    names
+}
+
+/// Memories from newest to oldest. `page` starts at 1.
+fn list(p: Place, page: u64, size: u64) -> Page needs { std.sys.Fs } fails { Problem } {
+    p.check()?
+    let out = Page { total: 0, items: [] }
+    let .Some(dir) = folder(p, false)? else { return out }
+    let skip = (page - 1).saturating_mul(size)
+    let file = std.bytes.Bytes.new()
+    let spans: Vec<Span> = []
+    for name in files(dir)? {
+        if !read_file(std.path.join(dir, name), mut file)? { continue }
+        let d = file.view_of()
+        spans.clear()
+        let head = head_end(d)
+        let replaced = replaced_ids(d, head)
+        let at = head
+        while next_entry(d, at) is .Some(s) {
+            if !is_replaced(replaced, s.id(d)) { spans.push(s) }
+            at = s.end
+        }
+        for i in 0..spans.len() {
+            if out.total + i >= skip && out.items.len() < size { out.items.push(memory_at(d, spans[spans.len() - 1 - i])) }
+        }
+        out.total += spans.len()
+    }
+    out
+}
+
+/// One memory that holds at least one of the query's words.
+@derive(Copy)
+priv struct Hit {
+    start: u64
+    file: u32
+    size: u32
+    words: u32
+    score: f32 = 0.0
+}
+
+/// The best `top` memories for `query`, ranked with BM25 (k1 1.2, b 0.75) over content and
+/// subject, as EverOS indexes them. Reads each file once, keeps only numbers for each match, and
+/// needs no index.
+fn search(p: Place, query: str, top: u64) -> Vec<Memory> needs { std.sys.Fs } fails { Problem } {
+    p.check()?
+    let keys = query_words(query)
+    if keys.is_empty() { fail Problem { why: "The query has no words to search for: use words of two or more characters that aren't stop words." } }
+    if keys.len() > 64 { fail Problem { why: "The query has more than 64 different words." } }
+    let .Some(dir) = folder(p, false)? else { return [] }
+    let terms = keys.len()
+    let names = files(dir)?
+    let file = std.bytes.Bytes.new()
+    let hits: Vec<Hit> = []
+    // How often each word is in each hit: `terms` numbers for each one.
+    let counts: Vec<u32> = []
+    let now: Vec<u32> = Vec.filled(terms, 0)
+    let holders: Vec<u64> = Vec.filled(terms, 0)
+    let total: u64 = 0
+    let all_words: u64 = 0
+    for f in 0..names.len() {
+        if !read_file(std.path.join(dir, names[f]), mut file)? { continue }
+        let d = file.view_of()
+        let head = head_end(d)
+        let replaced = replaced_ids(d, head)
+        let at = head
+        while next_entry(d, at) is .Some(s) {
+            at = s.end
+            if is_replaced(replaced, s.id(d)) { continue }
+            let q = parts(d, s)
+            let words = count_words(d, q.content, keys, mut now) + count_words(d, q.subject, keys, mut now)
+            total += 1
+            all_words += words
+            let any = false
+            for t in 0..terms { if now[t] > 0 { any = true; holders[t] += 1 } }
+            if !any { continue }
+            hits.push(Hit { start: s.start, file: f.to_u32(), size: (s.end - s.start).to_u32(), words: words.to_u32() })
+            for t in 0..terms { counts.push(now[t]); now[t] = 0 }
+        }
+    }
+    if hits.is_empty() { return [] }
+    let average = all_words.to_f64() / total.to_f64()
+    for h in 0..hits.len() {
+        let score = 0.0
+        for t in 0..terms {
+            let tf = counts[h * terms + t].to_f64()
+            if tf > 0.0 {
+                let df = holders[t].to_f64()
+                let idf = std.f64.ln(1.0 + (total.to_f64() - df + 0.5) / (df + 0.5))
+                score += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * hits[h].words.to_f64() / average))
+            }
+        }
+        hits[h].score = score.to_f32()
+    }
+    // Best first; of equal ones, the newer.
+    hits.sort_unstable_by { a, b =>
+        if a.score > b.score { return .Less }
+        if a.score < b.score { return .Greater }
+        if a.file != b.file { return a.file.cmp(b.file) }
+        b.start.cmp(a.start)
+    }
+    let out: Vec<Memory> = []
+    for h in 0..std.num.min(top, hits.len()) {
+        let hit = hits[h]
+        if read_hit(std.path.join(dir, names[hit.file.to_u64()]), hit)? is .Some(m) { out.push(Memory { score: hit.score.to_f64(), ..m }) }
+    }
+    out
+}
+
+/// Counts the words in a range, and in `now` those of the query.
+priv fn count_words(d: [u8], r: Range, keys: Vec<u64>, mut now: Vec<u32>) -> u64 {
+    let w = Words { at: r.from, end: r.to }
+    let n: u64 = 0
+    loop {
+        let key = w.next(d)
+        if key == 0 { return n }
+        n += 1
+        for t in 0..keys.len() { if keys[t] == key { now[t] += 1 } }
+    }
+}
+
+/// Reads one hit back. `None` when its file changed since the search read it.
+priv fn read_hit(path: str, hit: Hit) -> Option<Memory> needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => if e.kind is .NotFound { return .None } else { fail io(e) } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, hit.start, hit.size.to_u64()) catch { e => if e.kind is .UnexpectedEof { return .None } else { fail io(e) } }
+    let d = bytes.view_of()
+    let .Some(s) = next_entry(d, 0) else { return .None }
+    if s.start != 0 || s.end != d.len() { return .None }
+    .Some(memory_at(d, s))
+}
