@@ -1,14 +1,14 @@
-# everos-blood
+# everos-blood: a local EverOS memory store and MCP server in Blood
 
-Keeps memories for AI agents as plain Markdown files, with keyword search and an MCP server. Everything stays on your
-computer: no model, no cloud, no index, no background process. Written only in
-[Blood](https://github.com/anomalyco/blood), an early pre-alpha language, so expect rough edges.
+everos-blood is a local AI agent memory CLI and MCP server written in [Blood](https://github.com/anomalyco/blood) that covers the model-free Markdown storage part of [EverOS](https://github.com/EverMind-AI/EverOS) using the same file format and folder layout. It stores memories as plain Markdown files on your computer with BM25 keyword search and no model, cloud, index, or background process, for users who want local agent memory without a model or background service. **Semantic search is not covered, and none of the benchmark claims of EverOS apply here**, because search finds words, not meanings. It is not affiliated with EverMind AI, and Blood is an early pre-alpha language, so expect rough edges.
 
 It covers the local part of [EverOS](https://github.com/EverMind-AI/EverOS) that needs no model, and uses the same
 Markdown format and folders.
 
 **Semantic search is not covered, and none of the benchmark claims of EverOS apply here.** Search finds words, not
 meanings.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -88,3 +88,17 @@ Memory grows with the largest single day, because one file is read at a time.
 
 The file format, word rules, stop words and secret patterns come from [EverOS](https://github.com/EverMind-AI/EverOS) by
 EverMind AI. This project is not connected to them. Licensed under [Apache-2.0](LICENSE); see [NOTICE](NOTICE).
+
+## Questions
+
+### Can everos-blood replace EverOS?
+
+Only if you want local Markdown memory files with BM25 keyword search and a stdio MCP server, and you accept that Blood is an early pre-alpha language tested on Apple silicon only. It does not include EverOS's semantic search, embeddings, model-based rewriting, fact extraction, user profiles, cases, skills, knowledge base, sessions, HTTP server, or web API.
+
+### Can everos-blood share a data folder with a running EverOS server?
+
+It uses the same Markdown format and folder layout as EverOS, so you can read and edit the files by hand. However, do not write to a folder that a running EverOS server is using, because they do not take the same lock and one of the two writes could be lost.
+
+### How does the everos-blood MCP server differ from EverOS?
+
+Running `everos-blood mcp` exposes five stdio tools: `search_memory`, `add_memory`, `list_memories`, `update_memory`, and `delete_memories`. Unlike EverOS, `add_memory` takes `content` and `subject` instead of `user_message` and `assistant_message`, `update_memory` is new, and there is no HTTP server or web API.
